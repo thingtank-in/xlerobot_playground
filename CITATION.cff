@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: XLeRobot Playground
+message: If you use this work, please cite it and the projects it builds on.
+type: software
+authors:
+  - family-names: Patel
+    given-names: Prince
+repository-code: https://github.com/thingtank-in/xlerobot_playground
+license: Apache-2.0
+references:
+  - type: software
+    title: so101-pingpong-balance
+    authors:
+      - name: zecice
+    repository-code: https://github.com/zecice/so101-pingpong-balance
+    license: MIT
+  - type: software
+    title: microduck-playground
+    authors:
+      - family-names: von Essen
+        given-names: Hannes
+    repository-code: https://github.com/Vottivott/microduck-playground
+    license: Apache-2.0

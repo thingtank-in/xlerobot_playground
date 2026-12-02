@@ -1,0 +1,42 @@
+[build-system]
+requires = ["uv_build>=0.8.19,<0.12"]
+build-backend = "uv_build"
+
+[project]
+name = "xlerobot-playground"
+version = "0.1.0"
+description = "Experiments, task packages and hardware add-ons for XLeRobot, built on xlerobot_rl: ping-pong catch, juggle and pass"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "PrinceP" }]
+requires-python = ">=3.12, <3.13"
+dependencies = [
+    "xlerobot-rl",
+]
+
+[project.urls]
+Repository = "https://github.com/thingtank-in/xlerobot_playground"
+Training = "https://github.com/thingtank-in/xlerobot_rl"
+Runtime = "https://github.com/thingtank-in/xlerobot_rust"
+
+# Tasks register next to xlerobot_rl's through the same entry point.
+[project.entry-points."mjlab.tasks"]
+xlerobot_playground = "xlerobot_playground.tasks"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[tool.uv.sources]
+# Switch to a version pin at xlerobot_rl's first release.
+xlerobot-rl = { git = "https://github.com/thingtank-in/xlerobot_rl", branch = "main" }
+
+[tool.uv.build-backend]
+module-name = "xlerobot_playground"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+src = ["src"]
+line-length = 110

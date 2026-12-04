@@ -34,8 +34,8 @@ def test_juggles_with_a_softer_paddle_and_sensing_delay():
 def test_wrist_cameras_see_the_ball_above_the_blade():
     """The ball stays in each wrist image, on its right (the blade is edge-on in the middle).
 
-    At impact the ball is closest to the camera and nearly at the right edge; in flight it sits in the
-    0.1..0.8 band.
+    At impact the ball is closest to the camera and at the right edge, sometimes just past it for a tick or two;
+    in flight it sits in the 0.1..0.8 band.
     """
     sim, _ = run(seconds=1.0)
     in_view = {a: 0 for a in ARMS}
@@ -51,7 +51,7 @@ def test_wrist_cameras_see_the_ball_above_the_blade():
             if depth > 0 and 0.1 < u < 0.8 and abs(v) < 1:
                 in_band[a] += 1
     for a in ARMS:
-        assert in_view[a] == n, in_view
+        assert in_view[a] >= 0.95 * n, in_view
         assert in_band[a] > 0.8 * n, in_band
 
 

@@ -30,10 +30,10 @@ def _resize_nn(img: np.ndarray, size: tuple[int, int]) -> np.ndarray:
 def _external_camera(model: mujoco.MjModel) -> mujoco.MjvCamera:
     cam = mujoco.MjvCamera()
     cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam.lookat[:] = [0.25, 0.0, 1.0]
-    cam.distance = 1.3
+    cam.lookat[:] = [0.15, 0.0, 0.8]
+    cam.distance = 1.9
     cam.azimuth = 150
-    cam.elevation = -12
+    cam.elevation = -10
     return cam
 
 

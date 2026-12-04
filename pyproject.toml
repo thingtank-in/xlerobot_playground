@@ -24,6 +24,9 @@ Runtime = "https://github.com/thingtank-in/xlerobot_rust"
 [project.entry-points."mjlab.tasks"]
 xlerobot_playground = "xlerobot_playground.tasks"
 
+[project.scripts]
+pingpong-juggle-sim = "xlerobot_playground.sim.juggle:main"
+
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8"]
 

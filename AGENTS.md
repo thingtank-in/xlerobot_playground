@@ -8,14 +8,18 @@ with its result and media, hardware with print files, an integration note for th
 
 ```bash
 uv sync                 # pulls xlerobot_rl from GitHub (branch main until its first release)
-uv run pytest
+uv run pytest           # includes a 10 s headless juggle run
 uv run ruff check .
+uv run pingpong-juggle-sim --seconds 20 [--video out.mp4]   # the Stage 4 sim baseline (video needs ffmpeg and EGL)
 ```
 
 ## Repo map
 
 - `src/xlerobot_playground/tasks/`: `PLANNED` ids and one cfg module per stage (catch 3, juggle 4, pass 5). The docstring is
   the stage's sim pass; the constants are its gate numbers.
+- `src/xlerobot_playground/sim/juggle.py`: `MirrorLawJuggler` (wrist pitch mirrors the ball height, pitch/roll offsets
+  steer), `HeadAim`, `JuggleSim` (30 Hz ticks of 16 physics steps, bounce/apex/lost/in-view bookkeeping), the CLI.
+  `sim/render.py`: the 2x2 mosaic mp4 through ffmpeg. The scene, IK and projection come from `xlerobot_rl`.
 - `src/xlerobot_playground/onnx_policy_contract.py`: the contract per task, built with `xlerobot_rl.export`.
 - `experiments/pingpong/README.md`: the scoreboard. Update it when a gate passes, with the clip and the MCAP log.
 - `hardware/paddle-clamp/`: how the paddle is held and what a clamp must fix.

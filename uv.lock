@@ -344,7 +344,7 @@ dev = [
 [[package]]
 name = "xlerobot-rl"
 version = "0.1.0"
-source = { git = "https://github.com/thingtank-in/xlerobot_rl?branch=main#b2e7777030b27aedee91403ec4d701145832dc8b" }
+source = { git = "https://github.com/thingtank-in/xlerobot_rl?branch=main#ab6296dafa57a2a802323040f06bf7c08a4490c4" }
 dependencies = [
     { name = "mujoco" },
     { name = "numpy" },

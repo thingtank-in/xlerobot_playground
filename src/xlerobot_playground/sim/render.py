@@ -1,4 +1,5 @@
-"""Record the juggle simulation: head camera, external view, both wrist cameras, in one mp4 through ffmpeg."""
+"""Record the juggle simulation through ffmpeg: the 2x2 mosaic (head camera, external view, both wrist cameras) or
+a 720p orbit around the robot for showing it off."""
 
 from __future__ import annotations
 
@@ -18,6 +19,8 @@ HEAD = (640, 360)
 WRIST = (640, 480)
 TILE = (640, 360)
 """Every view is scaled to this tile; the mosaic is 2 x 2 tiles."""
+ORBIT = (1280, 720)
+"""The showcase view: one free camera circling the robot once per clip."""
 
 
 def _resize_nn(img: np.ndarray, size: tuple[int, int]) -> np.ndarray:
@@ -37,6 +40,22 @@ def _external_camera(model: mujoco.MjModel) -> mujoco.MjvCamera:
     return cam
 
 
+def _orbit_camera(progress: float) -> mujoco.MjvCamera:
+    """A full turn around the paddles over the clip, from behind-left, slightly above."""
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.lookat[:] = [0.15, 0.0, 0.9]
+    cam.distance = 1.35
+    cam.azimuth = 150 + 360 * progress
+    cam.elevation = -12
+    return cam
+
+
+def orbit_frame(sim: JuggleSim, renderer: mujoco.Renderer, progress: float) -> np.ndarray:
+    renderer.update_scene(sim.data, camera=_orbit_camera(progress))
+    return renderer.render()
+
+
 def mosaic(sim: JuggleSim, head: mujoco.Renderer, wrist: mujoco.Renderer, external: mujoco.MjvCamera) -> np.ndarray:
     """Top: head camera and the external view. Bottom: left and right wrist cameras."""
     d = sim.data
@@ -51,28 +70,49 @@ def mosaic(sim: JuggleSim, head: mujoco.Renderer, wrist: mujoco.Renderer, extern
     return np.vstack([np.hstack([top_left, top_right]), np.hstack(tiles)])
 
 
-def record(sim: JuggleSim, path: str | Path, seconds: float, fps: float = CONTROL_HZ, crf: int = 28) -> dict:
-    """Run `sim` for `seconds`, writing one mosaic frame per control tick; returns the run summary."""
+def record(sim: JuggleSim, path: str | Path, seconds: float, fps: float = CONTROL_HZ, crf: int = 28,
+           view: str = "mosaic") -> dict:
+    """Run `sim` for `seconds`, writing one frame per control tick; returns the run summary.
+
+    `view`: `mosaic` (the four cameras) or `orbit` (one 720p camera circling the robot)."""
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg is needed to write the video")
+    if view not in ("mosaic", "orbit"):
+        raise ValueError(f"view must be 'mosaic' or 'orbit', not {view!r}")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    head = mujoco.Renderer(sim.model, HEAD[1], HEAD[0])
-    wrist = mujoco.Renderer(sim.model, WRIST[1], WRIST[0])
-    external = _external_camera(sim.model)
-    w, h = 2 * TILE[0], 2 * TILE[1]
+    if view == "orbit":
+        head = mujoco.Renderer(sim.model, ORBIT[1], ORBIT[0])
+        wrist = None
+        w, h = ORBIT
+        n = max(1, round(seconds * CONTROL_HZ))
+        tick = [0]
+
+        def frame(s: JuggleSim) -> np.ndarray:
+            tick[0] += 1
+            return orbit_frame(s, head, tick[0] / n)
+    else:
+        head = mujoco.Renderer(sim.model, HEAD[1], HEAD[0])
+        wrist = mujoco.Renderer(sim.model, WRIST[1], WRIST[0])
+        external = _external_camera(sim.model)
+        w, h = 2 * TILE[0], 2 * TILE[1]
+
+        def frame(s: JuggleSim) -> np.ndarray:
+            return mosaic(s, head, wrist, external)
+
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps),
         "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf), "-preset", "medium", str(path),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     try:
-        summary = sim.run(seconds, on_tick=lambda s: proc.stdin.write(mosaic(s, head, wrist, external).tobytes()))
+        summary = sim.run(seconds, on_tick=lambda s: proc.stdin.write(frame(s).tobytes()))
     finally:
         proc.stdin.close()
         proc.wait()
         head.close()
-        wrist.close()
+        if wrist is not None:
+            wrist.close()
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed with {proc.returncode}")
     return summary

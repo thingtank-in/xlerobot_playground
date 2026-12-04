@@ -11,6 +11,7 @@ pixels through a detector and a latency-replaying filter instead.
 
     uv run pingpong-juggle-sim --seconds 20            # metrics only
     uv run pingpong-juggle-sim --seconds 20 --video experiments/pingpong/media/juggle_sim.mp4
+    uv run pingpong-juggle-sim --seconds 20 --video experiments/pingpong/media/juggle_orbit.mp4 --view orbit
 """
 
 from __future__ import annotations
@@ -320,6 +321,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--delay", type=int, default=0, help="ticks of delay on the ball state")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--video", default=None, help="write an mp4 of the head, wrist and external views")
+    p.add_argument("--view", default="mosaic", choices=("mosaic", "orbit"),
+                   help="mosaic: the four cameras; orbit: one 720p camera circling the robot")
     a = p.parse_args(argv)
     cfg = JuggleConfig(
         scene=SceneConfig(restitution=a.restitution, head_fovy_deg=a.head_fovy, light_model=a.video is None),
@@ -332,7 +335,7 @@ def main(argv: list[str] | None = None) -> None:
     if a.video:
         from xlerobot_playground.sim.render import record
 
-        summary = record(sim, a.video, a.seconds)
+        summary = record(sim, a.video, a.seconds, view=a.view)
     else:
         summary = sim.run()
     print(f"{summary['seconds']:.1f} s, head sees both balls {100 * summary['head_sees_both']:.1f} % of ticks")

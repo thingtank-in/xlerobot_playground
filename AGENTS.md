@@ -19,7 +19,7 @@ uv run pingpong-juggle-sim --seconds 20 [--video out.mp4]   # the Stage 4 sim ba
   the stage's sim pass; the constants are its gate numbers.
 - `src/xlerobot_playground/sim/juggle.py`: `MirrorLawJuggler` (wrist pitch mirrors the ball height, pitch/roll offsets
   steer), `HeadAim`, `JuggleSim` (30 Hz ticks of 16 physics steps, bounce/apex/lost/in-view bookkeeping), the CLI.
-  `sim/render.py`: the 2x2 mosaic mp4 through ffmpeg. The scene, IK and projection come from `xlerobot_rl`.
+  `sim/render.py`: the 2x2 mosaic or the 720p orbit mp4 through ffmpeg (`--view`). The scene, IK and projection come from `xlerobot_rl`.
 - `src/xlerobot_playground/onnx_policy_contract.py`: the contract per task, built with `xlerobot_rl.export`.
 - `experiments/pingpong/README.md`: the scoreboard. Update it when a gate passes, with the clip and the MCAP log.
 - `hardware/paddle-clamp/`: how the paddle is held and what a clamp must fix.

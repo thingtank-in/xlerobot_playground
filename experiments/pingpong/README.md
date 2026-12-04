@@ -30,6 +30,8 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 - [`media/juggle_sim.mp4`](media/juggle_sim.mp4): the Stage 4 sim baseline, 2026-12-04 ([frame](media/juggle_sim.jpg)). Top: head camera (640x360,
   panning and tilting to the midpoint of the balls) and an external view of the MakerMods cart; bottom: left and
   right wrist cameras, blade edge-on with the ball bouncing on its right (at impact it touches the right edge). `uv run pingpong-juggle-sim --seconds 20 --video media/juggle_sim.mp4`.
+- [`media/juggle_orbit.mp4`](media/juggle_orbit.mp4) ([frame](media/juggle_orbit.jpg)): the same run from one 720p camera
+  circling the robot, for showing it off. `uv run pingpong-juggle-sim --seconds 20 --video media/juggle_orbit.mp4 --view orbit`.
 
 ## The juggle baseline
 

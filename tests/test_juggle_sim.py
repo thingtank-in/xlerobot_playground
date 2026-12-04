@@ -5,7 +5,7 @@ import pytest
 from xlerobot_rl.robot.xlerobot_scene import ARMS, SceneConfig
 from xlerobot_rl.sim.camera import Pinhole
 
-from xlerobot_playground.sim.juggle import JuggleConfig, JuggleGains, JuggleSim
+from xlerobot_playground.sim.juggle import CameraModel, JuggleConfig, JuggleGains, JuggleSim
 
 
 def run(seconds=10.0, restitution=0.85, delay=0):
@@ -65,3 +65,63 @@ def test_mirror_gain_matches_the_restitution():
 def test_gains_are_the_documented_defaults():
     g = JuggleGains()
     assert (g.apex_target, g.lead_time, g.kappa_integral, g.lateral_gain) == (0.08, 0.08, 1.0, 0.8)
+
+
+def _rendering_available() -> bool:
+    import os
+
+    import mujoco
+
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    try:
+        sim, _ = run(seconds=0.0)
+        mujoco.Renderer(sim.model, 36, 64).close()
+    except Exception:  # noqa: BLE001 - any GL failure means no camera test on this machine
+        return False
+    return True
+
+
+def test_tracker_from_the_synthetic_head_camera():
+    """Step 2 on CI: the latency-replay tracker scored against the truth over a full 10 s run, from noisy, late,
+    dropped head-camera pixels (shadow mode: the controller juggles from the true state, so the run is the same as
+    the first test's whatever the tracker does). Stage 2 sim numbers: tracking under 1 cm, landing under 2 cm."""
+    cfg = JuggleConfig(scene=SceneConfig(light_model=True), seconds=10.0, seed=0, ball_source="synthetic", shadow=True)
+    sim = JuggleSim(cfg)
+    s = sim.run()
+    assert sim.tracked and 18 <= s["fps"] <= 30 and 0.07 <= s["latency"] <= 0.16
+    for a in ARMS:
+        assert s[a]["lost_at"] is None and s[a]["bounces"] >= 25, s[a]
+        assert s[a]["track_err_median"] < 0.01, s[a]
+        assert s[a]["landing_err_median"] < 0.01, s[a]
+        assert s[a]["landing_err_p95"] < 0.04, s[a]
+        assert s[a]["landing_time_err_median"] < 0.04, s[a]
+        assert s[a]["detection_rate"] > 0.85, s[a]
+        assert s[a]["relocks"] <= 5, s[a]
+
+
+def test_tracker_fed_controller_keeps_juggling_for_a_while():
+    """The mirror law on the tracker's estimate: it bounces, though at 100 ms latency it may lose the ball later."""
+    cfg = JuggleConfig(scene=SceneConfig(light_model=True), seconds=4.0, seed=2, ball_source="synthetic",
+                       camera=CameraModel(latency=(0.10, 0.10), fps=(25, 25)))
+    s = JuggleSim(cfg).run()
+    for a in ARMS:
+        assert s[a]["bounces"] >= 10 and s[a]["track_err_median"] < 0.01, s[a]
+
+
+def test_tracker_without_the_wrist_ray_still_lands_the_ball():
+    """The head camera alone (apparent radius plus the column prior) is enough for the landing prediction."""
+    cfg = JuggleConfig(scene=SceneConfig(light_model=True), seconds=6.0, seed=1, ball_source="synthetic", shadow=True,
+                       camera=CameraModel(wrist=False, latency=(0.10, 0.10), fps=(25, 25)))
+    s = JuggleSim(cfg).run()
+    for a in ARMS:
+        assert s[a]["landing_err_median"] < 0.025, s[a]  # about 1.5 cm; under 1 cm with the wrist ray
+
+
+@pytest.mark.skipif(not _rendering_available(), reason="needs a GL backend (EGL) to render the head camera")
+def test_tracker_from_rendered_head_frames():
+    """The detector on frames rendered from the head camera, the same tracker behind it."""
+    cfg = JuggleConfig(scene=SceneConfig(light_model=False), seconds=3.0, seed=0, ball_source="camera", shadow=True)
+    s = JuggleSim(cfg).run()
+    for a in ARMS:
+        assert s[a]["detection_rate"] > 0.4, s[a]
+        assert s[a]["track_err_median"] < 0.02, s[a]

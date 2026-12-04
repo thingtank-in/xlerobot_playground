@@ -17,9 +17,9 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 |---|---|---|---|
 | 0. Measure | Restitution, step responses, backlash, paddle speed, head camera latency, bus rates, Rust capture and ONNX on the Jetson. | A feasibility note. | not started |
 | 1. Platform | Balancer ported to the GPU env; same numbers; Rust runtime on the sim backend. | Both arms 4 min, no missed ticks, MCAP logged. | not started |
-| 2. Head camera | 3D error under 1 cm at rest, landing prediction under 2 cm. | Same on the robot; 20 drops and tosses, ball never lost. | sim scene only: the MakerMods XLeRobot (cart, both paddle arms, head camera on pan/tilt, base on a planar joint; `xlerobot_rl.robot.xlerobot_scene`), FOV assumed; head aim keeps both balls in frame; detector and tracker not started |
+| 2. Head camera | 3D error under 1 cm at rest, landing prediction under 2 cm. | Same on the robot; 20 drops and tosses, ball never lost. | sim pass, gate pending: the MakerMods XLeRobot scene (`xlerobot_rl.robot.xlerobot_scene`, FOV assumed), head aim keeps both balls in frame; `xlerobot_rl.perception` detector (red rubber, white ball) and latency-replay tracker: tracking error 0.5 cm median, landing prediction 0.5 cm median / 2 cm p95, with 18-30 fps, 70-160 ms latency, drops and outliers (`--ball-source synthetic`, on CI); on rendered frames (`camera`) the detector finds the ball in 60-95 % of head frames |
 | 3. Catch | 9 of 10 drops from 30 cm end balanced. | 8 of 10, each arm. | not started |
-| 4. Juggle | 50 bounces with randomization on. | 20 bounces, each arm, no motor over 65 C. | sim baseline, gate pending: mirror-law juggler, both arms, 70+ bounces in 20 s from the true ball state; RL not started |
+| 4. Juggle | 50 bounces with randomization on. | 20 bounces, each arm, no motor over 65 C. | sim baseline, gate pending: mirror-law juggler, both arms, 70+ bounces in 20 s from the true ball state; fed by the camera tracker it keeps the ball for 10 s in about half the runs at 100 ms latency (see below); RL not started |
 | 5. Pass | 30 passes in a row. | 10 passes in a row. | not started |
 
 ## Media
@@ -35,7 +35,8 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 
 ## The juggle baseline
 
-`xlerobot_playground.sim.juggle`, from the true ball state (step 1 of the sim plan; the head-camera pipeline is step 2).
+`xlerobot_playground.sim.juggle`, from the true ball state (step 1 of the sim plan) or from the head-camera
+pipeline (step 2, `--ball-source synthetic|camera`).
 
 - Only the wrist moves: pitch mirrors the ball's height (`z_paddle = z_rest - kappa * h`, kappa from the apex error
   with the deadbeat value plus an integral), so the blade passes through level as it meets the ball; pitch and roll
@@ -45,13 +46,25 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 - The head pans and tilts toward the midpoint of the two balls with a 2 deg dead zone and 90 deg/s rate limit.
 - Result, 20 s, two balls: 74 bounces per arm at restitution 0.85 (77 at 0.75), apex 8 cm +- 2 cm, offset under 6 cm,
   both balls in the head image on every tick, with 0 and 2 ticks (67 ms) of sensing delay.
-- Assumed until Stage 0 measures them: restitution 0.85, head camera fovy 55 deg, servo gains (kp 150, kv 2), the base's
-  velocity gains. The base rides on x, y, yaw joints (`drive_base(vx, vy, wz)`, the runtime's `robot.base` frame) and is
+- From the camera pipeline (step 2, 2026-12-04): `xlerobot_rl.perception.head_ball` finds the red rubber, then the
+  white ball above it; `ballistic.BallTracker` takes each ray at its capture time, rewinds and replays (gravity,
+  drag, the bounce off the moving blade), and predicts the next blade crossing. The head looks along the arms, so
+  the ball's depth comes from its apparent radius, the wrist camera's ray and a weak column prior. With 18-30 fps,
+  70-160 ms latency, 5 % drops and 2 % outliers the estimate is within 0.5 cm (median, 2 cm p95) of the truth and
+  the landing prediction within 0.5 cm and 15-20 ms; the tracker meets the Stage 2 sim numbers. The mirror law
+  does not: it needs the ball state about 80 ms ahead and the estimate's error spikes right after each bounce
+  (the new flight's frames are in transit), so one bad hit launches the ball; over 4 seeds, 5 of 8 arms keep
+  their ball for 10 s at 50-130 ms latency, 2 of 8 at 160 ms, and from the true state with 3 ticks (100 ms) of
+  pure delay it fails too. Pre-positioning during the ascent (`JuggleGains.one_sided`) and a rate limit on the paddle
+  command were tried and did not change that. Handling the latency is what the RL juggler (step 3) is for.
+- Assumed until Stage 0 measures them: restitution 0.85, head camera fovy 55 deg, fps and latency (the ranges are
+  asimov's), servo gains (kp 150, kv 2), the base's velocity gains. The base rides on x, y, yaw joints (`drive_base(vx, vy, wz)`, the runtime's `robot.base` frame) and is
   held still here; juggling while driving is a later experiment.
 
 ## Open questions
 
-- Which head camera is it, does it give depth, at what fps?
+- Which head camera is it, does it give depth, at what fps and latency? Is the paddle rubber red on the robot
+  (the detector masks red first)?
 - Task 1: "ball dropped onto the paddle, then catch and balance", or "the arm bounces it on purpose, then catches it"?
 - ~~Can we switch to an orange ball?~~ The ball stays white: [asimov-pingpong-balance](https://huggingface.co/cetiennec/asimov-pingpong-balance)
   finds a white ball from the head camera by masking the red rubber first and looking for white inside it.

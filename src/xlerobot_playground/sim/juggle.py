@@ -6,10 +6,24 @@ term on the apex height error closes the loop on bounce height. The blade normal
 horizontal offset and velocity to keep it over the centre. The head pans and tilts toward the midpoint of the two
 balls. Joint targets come from `xlerobot_rl.sim.ik.PaddleIk` and go to position servos at 30 Hz, like the robot.
 
-Step 1 of the plan: the controller reads the true ball state from the simulator. Step 2 feeds it from head-camera
-pixels through a detector and a latency-replaying filter instead.
+Where the controller's ball state comes from (`JuggleConfig.ball_source`):
+
+- `state`: the simulator's truth (step 1 of the plan).
+- `synthetic`: the truth projected into the head camera, with pixel noise, 18-30 fps, 70-160 ms of latency, drops
+  and outliers, fed through `xlerobot_rl.perception.ballistic.BallTracker`. No rendering, so it runs on CI, and it
+  is the noise model RL will train against.
+- `camera`: frames rendered from the head camera, `xlerobot_rl.perception.head_ball.detect` on each, then the same
+  tracker. Needs a GL backend (EGL).
+
+The head camera looks along the arms, so from it alone the ball's position along the arm (the depth) is only
+weakly observable, and that is the direction the lateral law has to see. Three things fix the depth, all in the
+tracker: the ball's apparent radius in the head image (a coarse range), the wrist camera's ray (its view is about
+30 deg off the head's, so the two rays triangulate), and a weak prior that the ball stays near the column above
+its blade centre. `CameraModel` switches each one.
 
     uv run pingpong-juggle-sim --seconds 20            # metrics only
+    uv run pingpong-juggle-sim --seconds 20 --ball-source synthetic [--shadow]   # --shadow: score the tracker only
+    MUJOCO_GL=egl uv run pingpong-juggle-sim --seconds 20 --ball-source camera
     uv run pingpong-juggle-sim --seconds 20 --video experiments/pingpong/media/juggle_sim.mp4
     uv run pingpong-juggle-sim --seconds 20 --video experiments/pingpong/media/juggle_orbit.mp4 --view orbit
 """
@@ -21,6 +35,8 @@ from dataclasses import dataclass, field
 
 import mujoco
 import numpy as np
+from xlerobot_rl.perception.ballistic import BallTracker, Plane, TrackerConfig
+from xlerobot_rl.perception.head_ball import DetectorConfig, assign_to_arms, detect, detect_white_ball
 from xlerobot_rl.robot.xlerobot_scene import (
     ARMS,
     BALL_RADIUS,
@@ -63,6 +79,11 @@ class JuggleGains:
     max_drop: float = 0.04
     """How far below rest the paddle may go, m."""
     max_rise: float = 0.05
+    one_sided: bool = False
+    """Mirror the ball only while it falls; while it rises, settle the paddle at the depth the mirror law wants at
+    the target apex. The ball's state right after a bounce is the least certain (the paddle's exact speed at
+    contact, and with a camera the frames of the new flight are still in transit), and nothing needs doing until
+    the apex, so the estimate is not used while the ball rises."""
 
 
 @dataclass
@@ -71,6 +92,41 @@ class ArmStats:
     apexes: list[float] = field(default_factory=list)
     lost_at: float | None = None
     max_offset: float = 0.0
+    track_err: list[float] = field(default_factory=list)
+    """|estimate - truth| of the ball position at each tick, m (camera modes)."""
+    landing_err: list[float] = field(default_factory=list)
+    """Predicted vs actual contact point on the blade, from the apex, m."""
+    landing_time_err: list[float] = field(default_factory=list)
+    frames: int = 0
+    detections: int = 0
+    wrist_frames: int = 0
+    wrist_detections: int = 0
+
+
+@dataclass
+class CameraModel:
+    """The head camera as the tracker sees it: frame rate, latency and detection failures, drawn per episode."""
+
+    fps: tuple[float, float] = (18.0, 30.0)
+    latency: tuple[float, float] = (0.07, 0.16)
+    """Capture to delivery, s; asimov measured about 105 ms on its robot. Stage 0 measures ours."""
+    jitter: float = 0.01
+    drop: float = 0.05
+    """Fraction of frames with no detection."""
+    outlier: float = 0.02
+    """Fraction of frames whose detection is a random pixel (synthetic mode)."""
+    pixel_noise: float = 0.7
+    sigma_floor_px: float = 1.5
+    """The tracker is told at least this much pixel noise, whatever the detector's luck: it keeps the gate open to
+    small model errors (the bounce) and the filter from over-trusting one frame."""
+    radius_noise_px: float = 1.0
+    """Noise on the ball's apparent radius (synthetic mode); 0 disables the range measurement."""
+    wrist: bool = True
+    """Also detect the ball in each wrist camera and give the tracker its ray."""
+    prior_sigma: float = 0.3
+    """The column prior: the ball is within this of the vertical line through its blade centre, m. Weak: it keeps
+    the depth from wandering off when nothing else measures it, without hiding a real offset."""
+    process_noise: float = 4.0
 
 
 class MirrorLawJuggler:
@@ -138,6 +194,8 @@ class MirrorLawJuggler:
         if self._toss:
             dz = g.toss_lift
             self._toss -= 1
+        elif g.one_sided and vz_now > 0 and not dead:
+            dz = -self.kappa * g.apex_target  # where the mirror law will want the paddle at the apex
         else:
             dz = -self.kappa * h
         dz = float(np.clip(dz, -g.max_drop, g.max_rise))
@@ -203,6 +261,12 @@ class JuggleConfig:
     state_delay_ticks: int = 0
     """Ticks of delay on the ball state the controller sees (latency rehearsal before the camera pipeline)."""
     seed: int = 0
+    ball_source: str = "state"
+    """`state`, `synthetic` or `camera` (see the module docstring)."""
+    camera: CameraModel = field(default_factory=CameraModel)
+    shadow: bool = False
+    """Run the camera pipeline but control from the true state: scores the tracker over a whole run whatever the
+    controller does with its estimate."""
 
 
 class JuggleSim:
@@ -226,6 +290,24 @@ class JuggleSim:
         self._delay: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
         self._contact = {a: False for a in self.arms}
         self._rising = {a: False for a in self.arms}
+        if self.cfg.ball_source not in ("state", "synthetic", "camera"):
+            raise ValueError(f"ball_source must be state, synthetic or camera, not {self.cfg.ball_source!r}")
+        if self.cfg.ball_source == "camera" and self.cfg.scene.light_model:
+            raise ValueError("the camera source needs the full visuals: SceneConfig(light_model=False)")
+        self.tracked = self.cfg.ball_source != "state"
+        # MuJoCo applies no air drag to the ball unless the scene sets a fluid density, so the tracker uses none.
+        # The blade's spring holds the ball for pi / sqrt(k) during a bounce.
+        tracker_cfg = TrackerConfig(drag=0.0, restitution=self.cfg.scene.restitution,
+                                    accel_noise=self.cfg.camera.process_noise,
+                                    contact_time=float(np.pi / np.sqrt(self.cfg.scene.contact_stiffness)),
+                                    max_step=self.model.opt.timestep)
+        self.trackers = {a: BallTracker(tracker_cfg) for a in self.arms} if self.tracked else {}
+        self._renderers: dict[tuple[int, int], mujoco.Renderer] = {}
+        self._pending: list[dict] = []
+        self._next_capture = 0.0
+        self._fps = 30.0
+        self._latency = 0.0
+        self._landing: dict[str, tuple[float, np.ndarray] | None] = {a: None for a in self.arms}
         self.reset()
 
     @property
@@ -241,6 +323,124 @@ class JuggleSim:
         self.stats = {a: ArmStats() for a in self.arms}
         self.in_view_ticks = 0
         self.ticks = 0
+        cam = self.cfg.camera
+        self._fps = float(self.rng.uniform(*cam.fps))
+        self._latency = float(self.rng.uniform(*cam.latency))
+        self._next_capture = self.data.time
+        self._pending = []
+        self._landing = {a: None for a in self.arms}
+        for a, tr in self.trackers.items():
+            tr.set_plane(self._plane(a))
+            pos, _ = self.ball_state(a)
+            tr.reset(self.data.time, pos, pos_sigma=0.02)
+
+    # The camera pipeline --------------------------------------------------------------------------------------
+
+    def _plane(self, arm: str) -> Plane:
+        site = self.model.site(f"{arm}_blade_center").id
+        vel = np.zeros(6)
+        mujoco.mj_objectVelocity(self.model, self.data, mujoco.mjtObj.mjOBJ_SITE, site, vel, 0)
+        return Plane(self.data.site_xpos[site].copy(), self.data.site_xmat[site].reshape(3, 3)[:, 2].copy(), vel[3:].copy())
+
+    def _blade_depths(self) -> dict[str, tuple[float, float, float]]:
+        return {a: self.head_cam.pixel(self.data, self.data.site(f"{a}_blade_center").xpos) for a in self.arms}
+
+    def _render(self, camera: str, cam: Pinhole) -> np.ndarray:
+        key = (cam.width, cam.height)
+        if key not in self._renderers:
+            self._renderers[key] = mujoco.Renderer(self.model, cam.height, cam.width)
+        r = self._renderers[key]
+        r.update_scene(self.data, camera=camera)
+        return r.render()
+
+    def _synthetic_pixel(self, cam: Pinhole, point: np.ndarray) -> tuple[float, float, float] | None:
+        """Where a camera would detect `point`: pixel noise, drops and outliers; None when not detected."""
+        cm = self.cfg.camera
+        px, py, depth = cam.pixel(self.data, point)
+        w, h = cam.width, cam.height
+        if depth <= 0.03 or not (0 <= px < w and 0 <= py < h) or self.rng.uniform() < cm.drop:
+            return None
+        if self.rng.uniform() < cm.outlier:
+            return float(self.rng.uniform(0, w)), float(self.rng.uniform(0, h)), float(self.rng.uniform(0.1, 0.6))
+        r_px = cam.radius_px(depth, BALL_RADIUS) + float(self.rng.normal(0, cm.radius_noise_px))
+        return (px + float(self.rng.normal(0, cm.pixel_noise)), py + float(self.rng.normal(0, cm.pixel_noise)),
+                cam.focal_px * BALL_RADIUS / max(r_px, 1.0))
+
+    def _capture(self) -> None:
+        """One frame from the head camera (and each wrist camera): rays per arm, delivered after the latency."""
+        cm = self.cfg.camera
+        now = self.data.time
+        deliver = now + self._latency + float(self.rng.uniform(-cm.jitter, cm.jitter))
+        blades = self._blade_depths()
+        found: dict[str, tuple[float, float, float] | None] = {}  # px, py, depth from the apparent radius
+        wrist: dict[str, tuple[float, float, float] | None] = {}
+        if self.cfg.ball_source == "synthetic":
+            for a in self.arms:
+                found[a] = self._synthetic_pixel(self.head_cam, self.ball_state(a)[0])
+                wrist[a] = self._synthetic_pixel(self.wrist_cams[a], self.ball_state(a)[0]) if cm.wrist else None
+        else:
+            img = self._render("head", self.head_cam)
+            depth = float(np.mean([b[2] for b in blades.values()]))
+            r_px = self.head_cam.radius_px(depth, BALL_RADIUS)
+            up_px = int(self.head_cam.focal_px * (3 * self.cfg.gains.apex_target + 0.05) / depth)
+            det_cfg = DetectorConfig(region_up_px=up_px)
+            paddles = detect(img, r_px, det_cfg)
+            arms = assign_to_arms(paddles, {a: (b[0], b[1]) for a, b in blades.items()})
+            for a in self.arms:
+                p = arms.get(a)
+                b = p.ball if p is not None else None
+                found[a] = (b.px, b.py, self.head_cam.focal_px * BALL_RADIUS / b.radius_px) if b is not None else None
+                wrist[a] = None
+                if cm.wrist:
+                    wc = self.wrist_cams[a]
+                    est = self.trackers[a].estimate(now)[0]
+                    epx, epy, edepth = wc.pixel(self.data, est)
+                    if edepth > 0.03:
+                        wimg = self._render(f"{a}_wrist", wc)
+                        d = detect_white_ball(wimg, wc.radius_px(edepth, BALL_RADIUS), predicted=(epx, epy))
+                        if d is not None:
+                            wrist[a] = (d.px, d.py, wc.focal_px * BALL_RADIUS / d.radius_px)
+        for a in self.arms:
+            st = self.stats[a]
+            st.frames += 1
+            if found[a] is not None:
+                st.detections += 1
+                px, py, depth = found[a]
+                origin, direction = self.head_cam.ray(self.data, px, py)
+                sigma = max(cm.pixel_noise, cm.sigma_floor_px) * blades[a][2] / self.head_cam.focal_px
+                m = {"deliver": deliver, "stamp": now, "arm": a, "origin": origin, "dir": direction, "sigma": sigma}
+                if cm.radius_noise_px > 0:
+                    r_px = self.head_cam.radius_px(depth, BALL_RADIUS)
+                    m["depth"] = self.head_cam.range_along_ray(px, py, depth)
+                    m["depth_sigma"] = max(2.0, cm.radius_noise_px) * depth / r_px  # d(depth)/d(r_px) * sigma_r
+                self._pending.append(m)
+            if cm.wrist:
+                st.wrist_frames += 1
+                if wrist[a] is not None:
+                    st.wrist_detections += 1
+                    wc = self.wrist_cams[a]
+                    px, py, depth = wrist[a]
+                    origin, direction = wc.ray(self.data, px, py)
+                    sigma = max(cm.pixel_noise, cm.sigma_floor_px) * depth / wc.focal_px
+                    self._pending.append({"deliver": deliver, "stamp": now, "arm": a, "origin": origin,
+                                          "dir": direction, "sigma": sigma})
+        self._next_capture += 1.0 / self._fps
+
+    def _deliver(self) -> None:
+        now = self.data.time
+        due = [m for m in self._pending if m["deliver"] <= now]
+        self._pending = [m for m in self._pending if m["deliver"] > now]
+        for m in sorted(due, key=lambda m: m["stamp"]):
+            tr = self.trackers[m["arm"]]
+            tr.update_ray(m["stamp"], m["origin"], m["dir"], m["sigma"])
+            if "depth" in m:
+                tr.update_depth(m["stamp"], m["origin"], m["dir"], m["depth"], m["depth_sigma"])
+
+    def estimated_state(self, arm: str) -> tuple[np.ndarray, np.ndarray]:
+        """The ball state the controller works from: the tracker's in camera modes, the truth otherwise."""
+        if not self.tracked or self.cfg.shadow:
+            return self.ball_state(arm)
+        return self.trackers[arm].estimate(self.data.time)
 
     def ball_state(self, arm: str) -> tuple[np.ndarray, np.ndarray]:
         j = self.ball_joint[arm]
@@ -256,20 +456,40 @@ class JuggleSim:
     def tick(self) -> None:
         """One 30 Hz control tick: controllers, then 16 physics steps, then bookkeeping."""
         m, d = self.model, self.data
+        if self.tracked:
+            self._deliver()
+            for a, tr in self.trackers.items():
+                tr.set_plane(self._plane(a), d.time)
+                tr.advance(d.time)
+                # The prior: the ball stays in the vertical column above the blade centre (the blade normal tilts).
+                tr.update_line(d.time, tr.plane.point, np.array([0.0, 0.0, 1.0]), self.cfg.camera.prior_sigma)
+                if self.stats[a].lost_at is None:
+                    self.stats[a].track_err.append(float(np.linalg.norm(tr.pos - self.ball_state(a)[0])))
         for a, j in self.jugglers.items():
-            self._delay[a].append(self.ball_state(a))
+            self._delay[a].append(self.estimated_state(a))
             pos, vel = self._delay[a].pop(0)
             d.ctrl[arm_actuator_ids(m, a)] = j.step(pos, vel)
         if self.arms:
-            mid = np.mean([self.ball_state(a)[0] for a in self.arms], axis=0)
+            mid = np.mean([self.estimated_state(a)[0] for a in self.arms], axis=0)
             self.head.step(d, mid)
         for _ in range(SUBSTEPS):
             mujoco.mj_step(m, d)
             for a in self.arms:
+                if self.tracked:
+                    # The paddle's pose at every physics step, so the tracker's bounce model knows the paddle's
+                    # velocity at the instant of contact (the runtime has the bus at about 200 Hz for this).
+                    self.trackers[a].set_plane(self._plane(a), d.time)
                 c = self.ball_in_contact(a)
                 if c and not self._contact[a]:
                     self.stats[a].bounces += 1
+                    if self.tracked and self._landing[a] is not None:
+                        t_pred, p_pred = self._landing[a]
+                        self.stats[a].landing_err.append(float(np.linalg.norm(p_pred[:2] - self.ball_state(a)[0][:2])))
+                        self.stats[a].landing_time_err.append(abs(t_pred - d.time))
+                        self._landing[a] = None
                 self._contact[a] = c
+        if self.tracked and self._next_capture <= d.time:
+            self._capture()
         self.ticks += 1
         all_seen = True
         for a in self.arms:
@@ -279,6 +499,9 @@ class JuggleSim:
             rising = vel[2] > 0
             if self._rising[a] and not rising:
                 st.apexes.append(float(pos[2] - (j.p0[2] + j.rest_offset)))
+                if self.tracked:
+                    c = self.trackers[a].predict_crossing(self._plane(a))
+                    self._landing[a] = (c[0], c[1]) if c is not None else None
             self._rising[a] = rising
             st.max_offset = max(st.max_offset, float(np.linalg.norm(pos[:2] - j.p0[:2])))
             blade_z = d.site_xpos[self.model.site(f"{a}_blade_center").id][2]
@@ -300,7 +523,8 @@ class JuggleSim:
         return self.summary()
 
     def summary(self) -> dict:
-        out = {"seconds": self.ticks / CONTROL_HZ, "head_sees_both": self.in_view_ticks / max(self.ticks, 1)}
+        out = {"seconds": self.ticks / CONTROL_HZ, "head_sees_both": self.in_view_ticks / max(self.ticks, 1),
+               "ball_source": self.cfg.ball_source, "fps": self._fps, "latency": self._latency}
         for a, s in self.stats.items():
             out[a] = {
                 "bounces": s.bounces,
@@ -309,6 +533,19 @@ class JuggleSim:
                 "max_offset": s.max_offset,
                 "lost_at": s.lost_at,
             }
+            if self.tracked:
+                te, le = np.array(s.track_err[30:] or [np.nan]), np.array(s.landing_err or [np.nan])
+                out[a].update({
+                    "track_err_median": float(np.nanmedian(te)),
+                    "track_err_p95": float(np.nanpercentile(te, 95)),
+                    "landing_err_median": float(np.nanmedian(le)),
+                    "landing_err_p95": float(np.nanpercentile(le, 95)),
+                    "landing_time_err_median": float(np.nanmedian(s.landing_time_err or [np.nan])),
+                    "detection_rate": s.detections / max(s.frames, 1),
+                    "wrist_detection_rate": s.wrist_detections / max(s.wrist_frames, 1),
+                    "rejected": self.trackers[a].rejected,
+                    "relocks": self.trackers[a].relocks,
+                })
         return out
 
 
@@ -323,13 +560,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--video", default=None, help="write an mp4 of the head, wrist and external views")
     p.add_argument("--view", default="mosaic", choices=("mosaic", "orbit"),
                    help="mosaic: the four cameras; orbit: one 720p camera circling the robot")
+    p.add_argument("--ball-source", default="state", choices=("state", "synthetic", "camera"),
+                   help="where the controller's ball state comes from (see the module docstring)")
+    p.add_argument("--shadow", action="store_true", help="run the camera pipeline but control from the true state")
     a = p.parse_args(argv)
+    light = a.video is None and a.ball_source != "camera"
     cfg = JuggleConfig(
-        scene=SceneConfig(restitution=a.restitution, head_fovy_deg=a.head_fovy, light_model=a.video is None),
+        scene=SceneConfig(restitution=a.restitution, head_fovy_deg=a.head_fovy, light_model=light),
         gains=JuggleGains(apex_target=a.apex),
         seconds=a.seconds,
         state_delay_ticks=a.delay,
         seed=a.seed,
+        ball_source=a.ball_source,
+        shadow=a.shadow,
     )
     sim = JuggleSim(cfg)
     if a.video:
@@ -338,12 +581,18 @@ def main(argv: list[str] | None = None) -> None:
         summary = record(sim, a.video, a.seconds, view=a.view)
     else:
         summary = sim.run()
-    print(f"{summary['seconds']:.1f} s, head sees both balls {100 * summary['head_sees_both']:.1f} % of ticks")
+    src = "" if not sim.tracked else f", ball from {a.ball_source} at {summary['fps']:.0f} fps, {1000 * summary['latency']:.0f} ms late"
+    print(f"{summary['seconds']:.1f} s, head sees both balls {100 * summary['head_sees_both']:.1f} % of ticks{src}")
     for arm in sim.arms:
         s = summary[arm]
         lost = f"lost at {s['lost_at']:.1f} s" if s["lost_at"] is not None else "never lost"
         print(f"  {arm}: {s['bounces']} bounces, apex {100 * s['apex_mean']:.1f} +- {100 * s['apex_std']:.1f} cm, "
               f"max offset {100 * s['max_offset']:.1f} cm, {lost}")
+        if sim.tracked:
+            print(f"    tracking error {100 * s['track_err_median']:.2f} cm median, {100 * s['track_err_p95']:.2f} cm p95; "
+                  f"landing {100 * s['landing_err_median']:.2f} cm median, {100 * s['landing_err_p95']:.2f} cm p95, "
+                  f"{1000 * s['landing_time_err_median']:.0f} ms; detections head {100 * s['detection_rate']:.0f} %, "
+                  f"wrist {100 * s['wrist_detection_rate']:.0f} %")
 
 
 if __name__ == "__main__":

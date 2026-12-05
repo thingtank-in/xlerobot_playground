@@ -19,7 +19,7 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 | 1. Platform | Balancer ported to the GPU env; same numbers; Rust runtime on the sim backend. | Both arms 4 min, no missed ticks, MCAP logged. | not started |
 | 2. Head camera | 3D error under 1 cm at rest, landing prediction under 2 cm. | Same on the robot; 20 drops and tosses, ball never lost. | sim pass, gate pending: the MakerMods XLeRobot scene (`xlerobot_rl.robot.xlerobot_scene`, FOV assumed), head aim keeps both balls in frame; `xlerobot_rl.perception` detector (red rubber, white ball) and latency-replay tracker: tracking error 0.5 cm median, landing prediction 0.5 cm median / 2 cm p95, with 18-30 fps, 70-160 ms latency, drops and outliers (`--ball-source synthetic`, on CI); on rendered frames (`camera`) the detector finds the ball in 60-95 % of head frames |
 | 3. Catch | 9 of 10 drops from 30 cm end balanced. | 8 of 10, each arm. | not started |
-| 4. Juggle | 50 bounces with randomization on. | 20 bounces, each arm, no motor over 65 C. | sim baseline, gate pending: mirror-law juggler, both arms, 70+ bounces in 20 s from the true ball state; fed by the camera tracker it keeps the ball for 10 s in about half the runs at 100 ms latency (see below); RL not started |
+| 4. Juggle | 50 bounces with randomization on. | 20 bounces, each arm, no motor over 65 C. | sim, not passed yet: mirror law plus an RL residual from the head-camera tracker, everything randomised: 71 % of arm-episodes reach 50 bounces (mirror law alone 22 %), median 78 vs 21 in 20 s (see below) |
 | 5. Pass | 30 passes in a row. | 10 passes in a row. | not started |
 
 ## Media
@@ -32,6 +32,41 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
   right wrist cameras, blade edge-on with the ball bouncing on its right (at impact it touches the right edge). `uv run pingpong-juggle-sim --seconds 20 --video media/juggle_sim.mp4`.
 - [`media/juggle_orbit.mp4`](media/juggle_orbit.mp4) ([frame](media/juggle_orbit.jpg)): the same run from one 720p camera
   circling the robot, for showing it off. `uv run pingpong-juggle-sim --seconds 20 --video media/juggle_orbit.mp4 --view orbit`.
+
+- [`media/juggle_compare.mp4`](media/juggle_compare.mp4) ([frame](media/juggle_compare.jpg)): the head camera on the
+  same randomised episode (seed 10022: 134 ms latency, 28 fps, one tick of command delay, restitution 0.87), the
+  mirror law alone on the left (both balls gone by 2 s), with the RL residual on the right (79 bounces each, 20 s).
+- [`media/juggle_rl.mp4`](media/juggle_rl.mp4) ([frame](media/juggle_rl.jpg)) and
+  [`media/juggle_rl_orbit.mp4`](media/juggle_rl_orbit.mp4) ([frame](media/juggle_rl_orbit.jpg)): that policy run as the
+  four-camera mosaic and the 720p orbit; [`media/juggle_baseline_latency.mp4`](media/juggle_baseline_latency.mp4): the
+  baseline's mosaic. `MUJOCO_GL=egl uv run pingpong-juggle-eval --policy policies/juggle.onnx --seed 10022 --video
+  media/juggle_rl.mp4 [--view orbit]` (or `--baseline`).
+
+## The RL juggler (step 3)
+
+`xlerobot_playground.tasks.juggle_env` (task `XLeRobot-Juggle`), trained with `xlerobot_rl`'s CPU PPO, 2026-12-05.
+
+- What it learns: a residual on the mirror law's paddle command (blade height +-2 cm, normal tilt +-0.1 rad in x
+  and y), from what the runtime will have: the tracker's estimate, its standard deviations and the age of the last
+  frame, the predicted landing, the blade from forward kinematics, the mirror law's own command and the last two
+  actions (30 values, `juggle_contract()`). Both arms share it; the right arm sees a mirrored world.
+- Randomised per episode: true restitution 0.78-0.9 (the tracker and mirror law believe 0.85), wrist servo kp
+  x0.8-1.25 and kv x0.7-1.4, 0 or 1 tick of command delay, 18-30 fps, 70-160 ms latency, drops and outliers,
+  drop height and offset.
+- Training: 338 iterations, 4.8 M arm-steps, 27 min on this 16-thread laptop (14 workers, about 3000 steps/s),
+  MLP 2 x 128 tanh. `uv run --extra train xlerobot-train --env xlerobot_playground.tasks.juggle_env:make_env
+  --name juggle --iters 340 --metric bounces` (from xlerobot_rl, with this package importable).
+- Result on 50 held-out episodes (100 arm-episodes of 20 s, `pingpong-juggle-eval`):
+
+  | controller | median bounces before the first loss | reach 50 | keep the ball 20 s |
+  |---|---|---|---|
+  | mirror law alone | 21 | 22 % | 13 % |
+  | mirror law + RL residual | 78 | 71 % | 57 % |
+
+- Not done: the sim pass asks for 50 bounces with randomisation on, reliably; 71 % is not that. Longer training
+  (the run was stopped when the rolling score flattened), a curriculum on latency, or the head camera's frame
+  rate as an input are the next things to try. On the robot the runtime needs the tracker, the mirror law and
+  this observation first (`integrations/xlerobot_rust/README.md`).
 
 ## The juggle baseline
 

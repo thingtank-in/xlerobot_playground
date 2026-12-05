@@ -179,6 +179,12 @@ class MirrorLawJuggler:
         self.kappa = float(np.clip(ff + self.kappa_int, g.kappa_min, g.kappa_max))
 
     def step(self, ball_pos: np.ndarray, ball_vel: np.ndarray) -> np.ndarray:
+        """Ball state in, five joint targets out."""
+        return self.joints(*self.command(ball_pos, ball_vel))
+
+    def command(self, ball_pos: np.ndarray, ball_vel: np.ndarray) -> tuple[float, np.ndarray]:
+        """The paddle command in task space: height change of the blade centre from home, m, and the tilt of its
+        normal (world x, y components). Call once per tick: it tracks the apexes."""
         g = self.g
         z_rest = self.p0[2] + self.rest_offset
         h_now, vz_now = ball_pos[2] - z_rest, ball_vel[2]
@@ -208,9 +214,15 @@ class MirrorLawJuggler:
         flight = 2 * np.sqrt(2 * apex / G)
         off = pos_l[:2] - self.p0[:2]
         tilt = g.lateral_gain * (-off / flight - ball_vel[:2]) / ((1 + self.e) * u)
+        return dz, self.clip_tilt(tilt)
+
+    def clip_tilt(self, tilt: np.ndarray) -> np.ndarray:
+        tilt = np.asarray(tilt, float)
         mag = np.linalg.norm(tilt)
-        if mag > g.max_tilt:
-            tilt *= g.max_tilt / mag
+        return tilt * (self.g.max_tilt / mag) if mag > self.g.max_tilt else tilt
+
+    def joints(self, dz: float, tilt: np.ndarray) -> np.ndarray:
+        """Joint targets for a paddle command: only the wrist moves (the linear map measured at home)."""
         d_flex_roll = np.linalg.solve(self._dn, tilt)
         q = self.q_home.copy()
         q[3] += dz / self._dz_dflex + d_flex_roll[0]
@@ -267,6 +279,8 @@ class JuggleConfig:
     shadow: bool = False
     """Run the camera pipeline but control from the true state: scores the tracker over a whole run whatever the
     controller does with its estimate."""
+    command_delay_ticks: int = 0
+    """Ticks between the joint targets and the servos (the bus write), on top of the sensing latency."""
 
 
 class JuggleSim:
@@ -308,6 +322,11 @@ class JuggleSim:
         self._fps = 30.0
         self._latency = 0.0
         self._landing: dict[str, tuple[float, np.ndarray] | None] = {a: None for a in self.arms}
+        self.nominal: dict[str, tuple[float, np.ndarray]] = {}
+        """The mirror law's paddle command this tick (from `sense`)."""
+        self.residual: dict[str, np.ndarray] = {a: np.zeros(3) for a in self.arms}
+        """Added to the mirror law's command (height m, tilt x, tilt y): the RL policy's action. Zero by default."""
+        self._cmd: dict[str, list[np.ndarray]] = {}
         self.reset()
 
     @property
@@ -319,6 +338,10 @@ class JuggleSim:
         for a, j in self.jugglers.items():
             j.reset(self.data.qpos[arm_joint_qpos_adr(self.model, a)])
             self._delay[a] = [self.ball_state(a)] * (self.cfg.state_delay_ticks + 1)
+            self._cmd[a] = [j.q_home.copy()] * self.cfg.command_delay_ticks
+            self.residual[a] = np.zeros(3)
+            self._rising[a] = False
+            self._contact[a] = False
         self.head.reset(self.data)
         self.stats = {a: ArmStats() for a in self.arms}
         self.in_view_ticks = 0
@@ -430,11 +453,15 @@ class JuggleSim:
         now = self.data.time
         due = [m for m in self._pending if m["deliver"] <= now]
         self._pending = [m for m in self._pending if m["deliver"] > now]
-        for m in sorted(due, key=lambda m: m["stamp"]):
-            tr = self.trackers[m["arm"]]
-            tr.update_ray(m["stamp"], m["origin"], m["dir"], m["sigma"])
-            if "depth" in m:
-                tr.update_depth(m["stamp"], m["origin"], m["dir"], m["depth"], m["depth_sigma"])
+        for a, tr in self.trackers.items():
+            mine = sorted((m for m in due if m["arm"] == a), key=lambda m: m["stamp"])
+            if not mine:
+                continue
+            with tr.batch():  # one rewind and replay for everything that arrived this tick
+                for m in mine:
+                    tr.update_ray(m["stamp"], m["origin"], m["dir"], m["sigma"])
+                    if "depth" in m:
+                        tr.update_depth(m["stamp"], m["origin"], m["dir"], m["depth"], m["depth_sigma"])
 
     def estimated_state(self, arm: str) -> tuple[np.ndarray, np.ndarray]:
         """The ball state the controller works from: the tracker's in camera modes, the truth otherwise."""
@@ -447,15 +474,29 @@ class JuggleSim:
         return self.data.xpos[self.model.body(f"ball_{arm}").id].copy(), self.data.qvel[j.dofadr[0] : j.dofadr[0] + 3].copy()
 
     def ball_in_contact(self, arm: str) -> bool:
-        b, p = self.ball_geom[arm], self.blade_geom[arm]
-        for c in self.data.contact[: self.data.ncon]:
-            if {c.geom1, c.geom2} == {b, p}:
-                return True
-        return False
+        return self.contacts()[arm]
+
+    def contacts(self) -> dict[str, bool]:
+        """Which balls touch their blade now (one pass over the contact list)."""
+        n = self.data.ncon
+        if n == 0:
+            return {a: False for a in self.arms}
+        g = self.data.contact.geom[:n]
+        out = {}
+        for a in self.arms:
+            b, p = self.ball_geom[a], self.blade_geom[a]
+            out[a] = bool(np.any(((g[:, 0] == b) & (g[:, 1] == p)) | ((g[:, 0] == p) & (g[:, 1] == b))))
+        return out
 
     def tick(self) -> None:
-        """One 30 Hz control tick: controllers, then 16 physics steps, then bookkeeping."""
-        m, d = self.model, self.data
+        """One 30 Hz control tick: `sense` then `act`."""
+        self.sense()
+        self.act()
+
+    def sense(self) -> None:
+        """The start of a tick: frames that arrived go into the trackers, and the mirror law computes its command
+        from the estimate (`nominal`)."""
+        d = self.data
         if self.tracked:
             self._deliver()
             for a, tr in self.trackers.items():
@@ -468,18 +509,31 @@ class JuggleSim:
         for a, j in self.jugglers.items():
             self._delay[a].append(self.estimated_state(a))
             pos, vel = self._delay[a].pop(0)
-            d.ctrl[arm_actuator_ids(m, a)] = j.step(pos, vel)
+            self.nominal[a] = j.command(pos, vel)
+
+    def act(self) -> None:
+        """The rest of the tick: joint targets (the mirror law's command plus `residual`), head aim, 16 physics
+        steps, the next camera frame, bookkeeping."""
+        m, d = self.model, self.data
+        for a, j in self.jugglers.items():
+            dz, tilt = self.nominal[a]
+            r = self.residual[a]
+            dz = float(np.clip(dz + r[0], -j.g.max_drop, j.g.max_rise))
+            q = j.joints(dz, j.clip_tilt(tilt + r[1:3]))
+            self._cmd[a].append(q)
+            d.ctrl[arm_actuator_ids(m, a)] = self._cmd[a].pop(0)
         if self.arms:
             mid = np.mean([self.estimated_state(a)[0] for a in self.arms], axis=0)
             self.head.step(d, mid)
         for _ in range(SUBSTEPS):
             mujoco.mj_step(m, d)
+            touching = self.contacts()
             for a in self.arms:
                 if self.tracked:
                     # The paddle's pose at every physics step, so the tracker's bounce model knows the paddle's
                     # velocity at the instant of contact (the runtime has the bus at about 200 Hz for this).
                     self.trackers[a].set_plane(self._plane(a), d.time)
-                c = self.ball_in_contact(a)
+                c = touching[a]
                 if c and not self._contact[a]:
                     self.stats[a].bounces += 1
                     if self.tracked and self._landing[a] is not None:

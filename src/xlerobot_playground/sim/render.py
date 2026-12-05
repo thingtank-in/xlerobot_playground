@@ -71,10 +71,11 @@ def mosaic(sim: JuggleSim, head: mujoco.Renderer, wrist: mujoco.Renderer, extern
 
 
 def record(sim: JuggleSim, path: str | Path, seconds: float, fps: float = CONTROL_HZ, crf: int = 28,
-           view: str = "mosaic") -> dict:
+           view: str = "mosaic", step=None) -> dict:
     """Run `sim` for `seconds`, writing one frame per control tick; returns the run summary.
 
-    `view`: `mosaic` (the four cameras) or `orbit` (one 720p camera circling the robot)."""
+    `view`: `mosaic` (the four cameras) or `orbit` (one 720p camera circling the robot). `step`: what advances one
+    tick (default `sim.tick`; the RL eval passes its policy step)."""
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg is needed to write the video")
     if view not in ("mosaic", "orbit"):
@@ -106,7 +107,13 @@ def record(sim: JuggleSim, path: str | Path, seconds: float, fps: float = CONTRO
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     try:
-        summary = sim.run(seconds, on_tick=lambda s: proc.stdin.write(frame(s).tobytes()))
+        if step is None:
+            summary = sim.run(seconds, on_tick=lambda s: proc.stdin.write(frame(s).tobytes()))
+        else:
+            for _ in range(round(seconds * CONTROL_HZ)):
+                step()
+                proc.stdin.write(frame(sim).tobytes())
+            summary = sim.summary()
     finally:
         proc.stdin.close()
         proc.wait()

@@ -23,6 +23,10 @@ uv run pingpong-juggle-sim --seconds 20 [--video out.mp4]   # the Stage 4 sim ba
   or from `xlerobot_rl.perception`'s tracker, with tracking and landing errors in the summary; `shadow` scores the
   tracker while the truth controls), the CLI.
   `sim/render.py`: the 2x2 mosaic or the 720p orbit mp4 through ffmpeg (`--view`). The scene, IK and projection come from `xlerobot_rl`.
+- `src/xlerobot_playground/tasks/juggle_env.py`: `JuggleEnv` (two agents, one per arm, residual on the mirror law,
+  randomisation, reward; `make_env` is the `xlerobot-train` factory, registered as `XLeRobot-Juggle`).
+  `juggle_eval.py`: `pingpong-juggle-eval`, an ONNX policy or the baseline over held-out seeds, `--video`.
+  `experiments/pingpong/policies/juggle.onnx|toml`: the committed policy. `runs/` is gitignored.
 - `src/xlerobot_playground/onnx_policy_contract.py`: the contract per task, built with `xlerobot_rl.export`.
 - `experiments/pingpong/README.md`: the scoreboard. Update it when a gate passes, with the clip and the MCAP log.
 - `hardware/paddle-clamp/`: how the paddle is held and what a clamp must fix.

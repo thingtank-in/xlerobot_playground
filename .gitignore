@@ -16,3 +16,6 @@ dist/
 .vscode/
 .idea/
 .DS_Store
+
+# Training runs (checkpoints, logs); a policy worth keeping is copied to experiments/
+runs/

@@ -7,9 +7,11 @@ CPU env; the baseline's apex target, lost-ball rule and bounce count are the rew
 Sim pass: 50 bounces in a row with latency and servo randomization on. Hardware gate: 20 bounces in
 a row, each arm, no motor over the temperature limit.
 
-Status 2026-12-04: the baseline (`xlerobot_playground.sim.juggle`) bounces both balls for 20 s in sim
-at restitution 0.85 and 0.75, with up to two ticks of sensing delay, from the true ball state. The RL
-env is not written yet; `TASKS` stays empty.
+Status 2026-12-05: the baseline (`xlerobot_playground.sim.juggle`) bounces both balls for 20 s in sim
+from the true ball state, but from the head-camera tracker with everything randomised only 22 % of
+arm-episodes reach 50 bounces. The RL env (`juggle_env`, registered as XLeRobot-Juggle) trains a
+residual on the mirror law; the committed policy (`experiments/pingpong/policies/juggle.onnx`) reaches
+50 bounces in 71 % (`juggle_eval`). The sim pass is not met yet.
 """
 
 STAGE = 4

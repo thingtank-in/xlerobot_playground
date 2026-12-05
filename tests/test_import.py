@@ -7,7 +7,7 @@ from xlerobot_playground.tasks import PLANNED, list_envs
 
 def test_registry_and_plan():
     assert xlerobot_playground.__version__
-    assert list_envs() == []
+    assert list_envs() == ["XLeRobot-Juggle"]
     assert set(PLANNED) == {"XLeRobot-Catch", "XLeRobot-Juggle", "XLeRobot-Pass"}
 
 

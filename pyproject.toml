@@ -15,6 +15,10 @@ dependencies = [
     "xlerobot-rl",
 ]
 
+[project.optional-dependencies]
+# Training (`xlerobot-train`): xlerobot_rl's CPU PPO and the CPU build of torch.
+train = ["xlerobot-rl[train]"]
+
 [project.urls]
 Repository = "https://github.com/thingtank-in/xlerobot_playground"
 Training = "https://github.com/thingtank-in/xlerobot_rl"
@@ -26,6 +30,7 @@ xlerobot_playground = "xlerobot_playground.tasks"
 
 [project.scripts]
 pingpong-juggle-sim = "xlerobot_playground.sim.juggle:main"
+pingpong-juggle-eval = "xlerobot_playground.tasks.juggle_eval:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8"]
@@ -33,6 +38,12 @@ dev = ["pytest>=8", "ruff>=0.8"]
 [tool.uv.sources]
 # Switch to a version pin at xlerobot_rl's first release.
 xlerobot-rl = { git = "https://github.com/thingtank-in/xlerobot_rl", branch = "main" }
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.uv.build-backend]
 module-name = "xlerobot_playground"

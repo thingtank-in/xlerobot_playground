@@ -80,3 +80,19 @@ def test_the_committed_policy_beats_the_baseline():
     total = sum(r["bounces"] for r in rl["rows"])
     assert total >= 80, rl["rows"]  # four arm-episodes, about 37 bounces each when nothing is lost
     assert total > sum(r["bounces"] for r in base["rows"]) + 20
+
+
+def test_curriculum_level_zero_is_the_easy_episode_and_one_the_full_task():
+    env = make_env()
+    env.set_level(0.0)
+    for seed in range(3):
+        env.reset(seed)
+        p = env.episode_params
+        assert p["restitution"] == 0.85 and p["command_delay"] == 0 and p["level"] == 0.0
+        assert p["fps"] == 30.0 and p["latency"] == 0.07
+    env.set_level(1.0)
+    full = make_env()
+    for seed in range(3):
+        env.reset(seed)
+        full.reset(seed)
+        assert env.episode_params == full.episode_params  # level 1 draws what the env always drew

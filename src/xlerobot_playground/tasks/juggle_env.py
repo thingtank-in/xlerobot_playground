@@ -15,6 +15,11 @@ Randomised per episode: true restitution (the tracker and the mirror law keep be
 stiffness and damping, one tick of command delay or none, the camera's frame rate and latency (`CameraModel`:
 18-30 fps, 70-160 ms, drops, outliers), drop height and offset of each ball.
 
+Curriculum (`set_level`, from the trainer's `--curriculum-iters`): at level 0 the episode is the easy one (camera
+at 30 fps and 70 ms, true restitution equal to the belief, nominal servos, no command delay); each range above
+opens linearly from that point to its full width at level 1, the default and the task the policy is judged on.
+Level 1 draws exactly what the env drew before the curriculum existed.
+
 Reward per arm per tick: at each apex over 3 cm, 0.5 plus up to 0.5 for being near the 8 cm target; minus the
 squared offset from the blade centre, the squared action and its change; -2 when the ball is lost (off the
 paddle, below it, or no apex over 3 cm for a second).
@@ -22,7 +27,7 @@ paddle, below it, or no apex over 3 cm for a second).
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 import mujoco
 import numpy as np
@@ -71,6 +76,11 @@ class JuggleEnvConfig:
     w_action: float = 0.01
     w_smooth: float = 0.02
     lost_penalty: float = 2.0
+    level: float = 1.0
+    """Curriculum difficulty, 0 (easy) .. 1 (the full randomisation above); see `JuggleEnv.set_level`."""
+    easy_fps: float = 30.0
+    easy_latency: float = 0.07
+    """Where the camera's ranges start at level 0: its best case."""
 
 
 class JuggleEnv:
@@ -102,21 +112,38 @@ class JuggleEnv:
                 "action_scale": ACTION_SCALE.tolist(), "contract": juggle_contract().to_toml(),
                 "config": asdict(self.cfg)}
 
+    def set_level(self, level: float) -> None:
+        """Curriculum difficulty in [0, 1], used from the next reset."""
+        self.cfg.level = float(np.clip(level, 0.0, 1.0))
+
     # Episode ------------------------------------------------------------------------------------------------------
+
+    def _range(self, full: tuple[float, float], easy: float) -> tuple[float, float]:
+        """`full` shrunk toward `easy` by the curriculum level (unchanged at level 1)."""
+        lv = self.cfg.level
+        if lv >= 1.0:
+            return full
+        return easy + lv * (full[0] - easy), easy + lv * (full[1] - easy)
 
     def _randomize(self) -> None:
         c, m, r = self.cfg, self.sim.model, self.rng
-        e = float(r.uniform(*c.restitution)) if c.randomize else c.restitution_belief
+        e = float(r.uniform(*self._range(c.restitution, c.restitution_belief))) if c.randomize else c.restitution_belief
         for g in self._blades:
             m.geom_solref[g] = restitution_to_solref(e, self._stiffness)
-        kp = self._kp * (r.uniform(*c.servo_kp_scale, self._kp.size) if c.randomize else 1.0)
-        kv = self._kv * (r.uniform(*c.servo_kv_scale, self._kv.size) if c.randomize else 1.0)
+        kp = self._kp * (r.uniform(*self._range(c.servo_kp_scale, 1.0), self._kp.size) if c.randomize else 1.0)
+        kv = self._kv * (r.uniform(*self._range(c.servo_kv_scale, 1.0), self._kv.size) if c.randomize else 1.0)
         m.actuator_gainprm[self._acts, 0] = kp
         m.actuator_biasprm[self._acts, 1] = -kp
         m.actuator_biasprm[self._acts, 2] = -kv
         delay = int(r.integers(c.command_delay_ticks[0], c.command_delay_ticks[1] + 1)) if c.randomize else 0
+        if c.randomize and c.level < 1.0 and delay > c.command_delay_ticks[0] and r.random() >= c.level:
+            delay = c.command_delay_ticks[0]  # the extra delay comes in with the level
         self.sim.cfg.command_delay_ticks = delay
-        self.episode_params = {"restitution": e, "command_delay": delay}
+        cam = c.camera
+        if c.randomize and c.level < 1.0:
+            cam = replace(cam, fps=self._range(cam.fps, c.easy_fps), latency=self._range(cam.latency, c.easy_latency))
+        self.sim.cfg.camera = cam
+        self.episode_params = {"restitution": e, "command_delay": delay, "level": c.level}
 
     def reset(self, seed: int | None = None) -> np.ndarray:
         if seed is not None:

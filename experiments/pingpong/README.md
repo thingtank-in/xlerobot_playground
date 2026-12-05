@@ -19,7 +19,7 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 | 1. Platform | Balancer ported to the GPU env; same numbers; Rust runtime on the sim backend. | Both arms 4 min, no missed ticks, MCAP logged. | not started |
 | 2. Head camera | 3D error under 1 cm at rest, landing prediction under 2 cm. | Same on the robot; 20 drops and tosses, ball never lost. | sim pass, gate pending: the MakerMods XLeRobot scene (`xlerobot_rl.robot.xlerobot_scene`, FOV assumed), head aim keeps both balls in frame; `xlerobot_rl.perception` detector (red rubber, white ball) and latency-replay tracker: tracking error 0.5 cm median, landing prediction 0.5 cm median / 2 cm p95, with 18-30 fps, 70-160 ms latency, drops and outliers (`--ball-source synthetic`, on CI); on rendered frames (`camera`) the detector finds the ball in 60-95 % of head frames |
 | 3. Catch | 9 of 10 drops from 30 cm end balanced. | 8 of 10, each arm. | not started |
-| 4. Juggle | 50 bounces with randomization on. | 20 bounces, each arm, no motor over 65 C. | sim, not passed yet: mirror law plus an RL residual from the head-camera tracker, everything randomised: 71 % of arm-episodes reach 50 bounces (mirror law alone 22 %), median 78 vs 21 in 20 s (see below) |
+| 4. Juggle | 50 bounces with randomization on. | 20 bounces, each arm, no motor over 65 C. | sim, not passed yet: mirror law plus an RL residual from the head-camera tracker, everything randomised: 72 % of arm-episodes reach 50 bounces (mirror law alone 18 %), median 78 vs 21 in 20 s (see below) |
 | 5. Pass | 30 passes in a row. | 10 passes in a row. | not started |
 
 ## Media
@@ -40,7 +40,9 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
   [`media/juggle_rl_orbit.mp4`](media/juggle_rl_orbit.mp4) ([frame](media/juggle_rl_orbit.jpg)): that policy run as the
   four-camera mosaic and the 720p orbit; [`media/juggle_baseline_latency.mp4`](media/juggle_baseline_latency.mp4): the
   baseline's mosaic. `MUJOCO_GL=egl uv run pingpong-juggle-eval --policy policies/juggle.onnx --seed 10022 --video
-  media/juggle_rl.mp4 [--view orbit]` (or `--baseline`).
+  media/juggle_rl.mp4 [--view orbit]` (or `--baseline`). Recorded with the first policy (run v1, before the
+  tracker rewrite). The committed policy is now v2; on this seed it keeps the left ball for the whole 20 s (78
+  bounces) but loses the right one at 3.6 s, one of the rare losses described below, so these clips stay v1's.
 
 ## The RL juggler (step 3)
 
@@ -53,19 +55,33 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 - Randomised per episode: true restitution 0.78-0.9 (the tracker and mirror law believe 0.85), wrist servo kp
   x0.8-1.25 and kv x0.7-1.4, 0 or 1 tick of command delay, 18-30 fps, 70-160 ms latency, drops and outliers,
   drop height and offset.
-- Training: 338 iterations, 4.8 M arm-steps, 27 min on this 16-thread laptop (14 workers, about 3000 steps/s),
-  MLP 2 x 128 tanh. `uv run --extra train xlerobot-train --env xlerobot_playground.tasks.juggle_env:make_env
-  --name juggle --iters 340 --metric bounces` (from xlerobot_rl, with this package importable).
-- Result on 50 held-out episodes (100 arm-episodes of 20 s, `pingpong-juggle-eval`):
+- Training, run v1: 338 iterations, 4.8 M arm-steps, 27 min on this 16-thread laptop (14 workers, about 3000
+  steps/s), MLP 2 x 128 tanh, stopped when the rolling score flattened.
+- Training, run v2 (the committed policy): the same recipe with a curriculum, 1200 iterations, 12.3 M arm-steps,
+  79 min on 10 workers (about 2900 steps/s with the faster tracker, on 4 fewer workers than v1). The episode's difficulty ramps
+  linearly over the first 400 iterations from the easy case (30 fps, 70 ms, restitution as believed, nominal
+  servos, no command delay) to the full randomisation; `best.onnx`, picked on the rolling bounce count at full
+  difficulty, is iteration 1188. `uv run --extra train xlerobot-train --env
+  xlerobot_playground.tasks.juggle_env:make_env --name juggle_v2 --iters 1200 --workers 10 --metric bounces
+  --curriculum-iters 400`.
+- Result on 200 held-out episodes (400 arm-episodes of 20 s, seeds 10000-10049 and 20000-20149,
+  `pingpong-juggle-eval`), all with the current tracker:
 
   | controller | median bounces before the first loss | reach 50 | keep the ball 20 s |
   |---|---|---|---|
-  | mirror law alone | 21 | 22 % | 13 % |
-  | mirror law + RL residual | 78 | 71 % | 57 % |
+  | mirror law alone | 22 | 18 % | 8 % |
+  | mirror law + RL residual, v1 | 76 | 66 % | 49 % |
+  | mirror law + RL residual, v2 (curriculum) | 78 | 72 % | 55 % |
 
-- Not done: the sim pass asks for 50 bounces with randomisation on, reliably; 71 % is not that. Longer training
-  (the run was stopped when the rolling score flattened), a curriculum on latency, or the head camera's frame
-  rate as an input are the next things to try. On the robot the runtime needs the tracker, the mirror law and
+  One arm-episode's outcome is chaotic in the details (a 1e-12 difference in the tracker sends the ball on a
+  different path within a second), so these rates carry about +-2 points of sampling noise; v1 scored 71 % on the
+  first 100 arm-episodes with the previous tracker build and 62 % on the same seeds with the current one.
+- Not done: the sim pass asks for 50 bounces with randomisation on, reliably; 72 % is not that. What the
+  curriculum and the longer run showed: the policy's pass rate is flat across latency (67-75 % from 70 to 160 ms),
+  frame rate, restitution and command delay, and its losses are spread evenly over the 20 s (about 3 % of
+  arm-episodes per second). So it is not one hard condition or a bad start: some rare event loses the ball at any
+  time. The next step is to log what happens at each loss (tracker error and relocks, a dropped or outlier frame,
+  the hit point on the blade) before training more. On the robot the runtime needs the tracker, the mirror law and
   this observation first (`integrations/xlerobot_rust/README.md`).
 
 ## The juggle baseline

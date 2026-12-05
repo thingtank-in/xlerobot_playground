@@ -10,6 +10,8 @@ dist/
 /logs/
 /wandb/
 *.onnx
+# ...except the policies an experiment ships (small, and the scoreboard refers to them)
+!experiments/*/policies/*.onnx
 *.pt
 *.mcap
 .env

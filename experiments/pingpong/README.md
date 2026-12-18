@@ -48,6 +48,11 @@ The full plan is [docs/pingpong-plan.md](../../docs/pingpong-plan.md). This page
 
 `xlerobot_playground.tasks.juggle_env` (task `XLeRobot-Juggle`), trained with `xlerobot_rl`'s CPU PPO, 2026-12-05.
 
+Try it in the browser: [xlerobot_web_sim](https://thingtank-in.github.io/xlerobot_web_sim/) runs this policy and the
+mirror law in MuJoCo WASM, from the exact ball state or through the late head-camera model
+([source](https://github.com/thingtank-in/xlerobot_web_sim)). Changes to the tracker, the mirror law or the observation
+need the same change in its JavaScript ports there.
+
 - What it learns: a residual on the mirror law's paddle command (blade height +-2 cm, normal tilt +-0.1 rad in x
   and y), from what the runtime will have: the tracker's estimate, its standard deviations and the age of the last
   frame, the predicted landing, the blade from forward kinematics, the mirror law's own command and the last two
